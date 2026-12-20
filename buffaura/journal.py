@@ -557,21 +557,17 @@ def roi_rect(cfg: dict, game_rect: tuple[int, int, int, int]) -> tuple[int, int,
 # 선택 기록
 # ---------------------------------------------------------------------------
 def sig_match(a, b) -> bool:
-    """두 유적 창 지문이 같은 창인지. 줄 수·칸 수·노란 장식 위치는 똑같아야 하고,
-    룬 이름은 마우스 강조 등으로 한두 칸 다르게 읽힐 수 있어 85% 이상 같으면 같은 창으로 본다."""
+    """두 유적 창 지문이 같은 창인지. 줄 수·칸 수·노란 장식 위치·룬 이름이 모두 같아야 한다.
+    단, 한쪽에서 못 읽은 칸(이름 없음)은 비교에서 뺀다."""
     if a is None or b is None or len(a) != len(b):
         return False
-    same = total = 0
     for ra, rb in zip(a, b):
         if len(ra) != len(rb):
             return False
         for (na, ha), (nb, hb) in zip(ra, rb):
-            if bool(ha) != bool(hb):
+            if bool(ha) != bool(hb) or (na and nb and na != nb):
                 return False
-            if na and nb:
-                total += 1
-                same += na == nb
-    return total == 0 or same / total >= 0.85
+    return True
 
 
 class SelectionTracker:
