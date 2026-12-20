@@ -309,8 +309,13 @@ class CaptureWorker(QThread):
             chosen = set(sel.chosen(exclude_sig=cur_sig))
             if rows:
                 # 이번 프레임에 안 보인 줄(마우스를 올려 강조된 줄 등)은 기억해 둔 내용으로 채움
-                for sk, info in sorted(self._session_rows.items()):
+                srows = sorted(self._session_rows.items())
+                for idx, (sk, info) in enumerate(srows):
                     x0_, y0_, x1_, y1_ = info["rect"]
+                    if idx + 1 < len(srows):
+                        # 아래 줄이 이번 프레임에 안 보였으면(마우스 강조) 이 줄 영역이 그 줄까지 늘어나 있으므로
+                        # 기억해 둔 다음 줄 위쪽에서 자른다
+                        y1_ = min(y1_, srows[idx + 1][1]["rect"][1])
                     rows_screen.append((x0_, y0_, x1_, y1_, list(self._jrow_runes.get(info["runes_key"], []))))
                     for (cx_, cy_, cw_, ch_, hl_, name_, ok_) in info["cells"]:
                         cells_out.append({"x": cx_, "y": cy_, "w": cw_, "h": ch_, "highlighted": hl_, "name": name_,

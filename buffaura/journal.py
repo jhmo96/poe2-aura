@@ -8,7 +8,11 @@
 from __future__ import annotations
 
 import glob
+import hashlib
+import logging
 import os
+import re
+import shutil
 import threading
 import time
 from dataclasses import dataclass, field
@@ -102,6 +106,86 @@ def similarity(a: np.ndarray, b: np.ndarray) -> float:
     return float(cv2.matchTemplate(b, t, cv2.TM_CCOEFF_NORMED).max())
 
 
+# v1.0.1에서 룬 이름을 게임 이름으로 정리함 (이전 버전 폴더 → 새 이름)
+RUNE_RENAMES = {
+    "무명01": "적응형", "무명02": "폭풍", "무명03": "맹독성", "무명04": "분광", "무명05": "달", "무명06": "대지",
+    "무명07": "환영", "무명08": "천공", "무명09": "회오리바람", "무명10": "하늘", "무명11": "격노", "무명12": "화산",
+    "무명13": "돌", "무명14": "해일", "무명15": "비전", "무명16": "번개", "무명17": "전기 처형", "무명18": "수호",
+    "무명19": "보호", "무명20": "화염", "무명21": "냉기",
+}
+_AUTO_RE = re.compile(r"^룬_새\d+$")
+
+
+def _sha1(path: str) -> str:
+    with open(path, "rb") as f:
+        return hashlib.sha1(f.read()).hexdigest()
+
+
+def _merge_folder(src: str, dst: str) -> None:
+    """src 폴더의 샘플을 dst로 옮긴다 (같은 파일은 버림)."""
+    os.makedirs(dst, exist_ok=True)
+    have = {_sha1(os.path.join(dst, f)) for f in os.listdir(dst) if f.lower().endswith(".png")}
+    for f in os.listdir(src):
+        sp = os.path.join(src, f)
+        if not os.path.isfile(sp):
+            continue
+        if f.lower().endswith(".png") and _sha1(sp) in have:
+            os.remove(sp)
+            continue
+        dp, n = os.path.join(dst, f), 1
+        while os.path.exists(dp):
+            base, ext = os.path.splitext(f)
+            dp, n = os.path.join(dst, f"{base}_{n}{ext}"), n + 1
+        shutil.move(sp, dp)
+    try:
+        os.rmdir(src)
+    except OSError:
+        pass
+
+
+def migrate_rune_names(root: str, refs_dir: str | None = None) -> list[tuple[str, str]]:
+    """이전 이름(무명NN)과 자동 등록 이름(룬_새NN) 폴더를 게임 룬 이름으로 바꾼다.
+    자동 등록 룬은 assets/rune_refs/<이름>.png 와 무늬가 같을 때만 옮기고, 직접 바꾼 이름은 건드리지 않는다."""
+    done: list[tuple[str, str]] = []
+    if not os.path.isdir(root):
+        return done
+    try:
+        for old, new in RUNE_RENAMES.items():
+            src = os.path.join(root, old)
+            if os.path.isdir(src):
+                _merge_folder(src, os.path.join(root, new))
+                done.append((old, new))
+        refs_dir = refs_dir or os.path.join(os.path.dirname(root), "rune_refs")
+        refs = []
+        for f in sorted(glob.glob(os.path.join(refs_dir, "*.png"))):
+            img = imread(f)
+            if img is not None:
+                refs.append((os.path.splitext(os.path.basename(f))[0], ink_map(img)))
+        if refs:
+            for d in sorted(os.listdir(root)):
+                src = os.path.join(root, d)
+                if not (_AUTO_RE.match(d) and os.path.isdir(src)):
+                    continue
+                best, best_name = 0.0, ""
+                for f in glob.glob(os.path.join(src, "*.png")):
+                    img = imread(f)
+                    if img is None:
+                        continue
+                    m = ink_map(img)
+                    for name, ref in refs:
+                        sc = max(similarity(m, ref), similarity(ref, m))
+                        if sc > best:
+                            best, best_name = sc, name
+                if best >= 0.8:
+                    _merge_folder(src, os.path.join(root, best_name))
+                    done.append((d, best_name))
+    except Exception:
+        logging.getLogger("buffaura").exception("룬 이름 정리 실패")
+    if done:
+        logging.getLogger("buffaura").info("룬 이름 정리: %s", ", ".join(f"{a}→{b}" for a, b in done))
+    return done
+
+
 class RuneLibrary:
     def __init__(self, root: str | None = None, threshold: float = 0.6):
         self.root = root or os.path.join(ASSETS_DIR, "runes")
@@ -110,6 +194,7 @@ class RuneLibrary:
         self.samples: list[tuple[str, np.ndarray, str]] = []   # (이름, ink map, 파일)
         self.icons: dict[str, str] = {}                        # 이름 → 대표 이미지 파일
         self._cache: dict[bytes, tuple[str, float]] = {}
+        migrate_rune_names(self.root)
         self.reload()
 
     def reload(self) -> None:
@@ -285,6 +370,58 @@ def analyze(roi: np.ndarray, cfg: dict, s: float, lib: RuneLibrary | None, cache
                 y = best + chi
                 continue
         y += 1
+
+    # 2) 마우스를 올린 줄은 테두리가 금색으로 바뀌어 위 방법으로는 안 잡힌다.
+    #    줄 간격이 일정하므로 빈자리(첫 줄 자리, 두 줄 간격만큼 벌어진 곳)에 칸 테두리가 있으면 줄로 넣는다.
+    def cells_at(top: int) -> int:
+        yb0, yb1 = top + int(4 * s), top + int(ch) - int(4 * s)
+        if top < 0 or yb1 >= H:
+            return 0
+        n = 0
+        for k in range(int(cfg["max_cells"])):
+            cx = int(round(x0 + k * pitch))
+            xr = cx + int(round(cw)) - 1
+            if xr + 3 >= W:
+                break
+            if not ((_dark_line(L, cx, yb0, yb1) >= 30 or _blue_line(roi, cx + int(3 * s), yb0, yb1))
+                    and (_dark_line(L, xr, yb0, yb1) >= 30 or _blue_line(roi, xr - int(3 * s), yb0, yb1))):
+                break
+            n += 1
+        return n
+
+    def find_near(pred: float) -> int | None:
+        best, best_n = None, 0
+        for dy in (0, 1, -1, 2, -2, 3, -3):
+            t = int(round(pred)) + dy
+            n = cells_at(t)
+            if n > best_n:
+                best, best_n = t, n
+        return best if best_n >= 3 else None
+
+    if rows_top:
+        gaps = [b - a for a, b in zip(rows_top, rows_top[1:])]
+        pitches = sorted({g for g in gaps if g >= chi + 6}) or [int(round(47 * s)), int(round(81 * s))]
+        rp = min(pitches)
+        filled = [rows_top[0]]
+        for a, b in zip(rows_top, rows_top[1:]):
+            g = b - a
+            for p in pitches:
+                if g >= 1.6 * rp and abs(g - 2 * p) <= 4 * s:
+                    t = find_near(a + p)
+                    if t is not None:
+                        filled.append(t)
+                        break
+            filled.append(b)
+        # 첫 줄(일지 맨 위 줄)에 마우스가 있는 경우
+        first = cfg.get("first_row_y", 155) * s - cfg["roi"][1] * s
+        if filled[0] - first >= chi + 6:
+            for p in pitches:
+                if abs(filled[0] - p - first) <= 4 * s:
+                    t = find_near(first)
+                    if t is not None:
+                        filled.insert(0, t)
+                    break
+        rows_top = filled
 
     yel = _yellow(roi)
     rows: list[Row] = []

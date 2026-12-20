@@ -109,11 +109,17 @@ def apply_update(info: dict, log=print) -> bool:
             f.write(data)
         ext = os.path.join(tmp, "x")
         with zipfile.ZipFile(zpath) as z:
+            for zi in z.infolist():
+                if not zi.flag_bits & 0x800:          # UTF-8 표시 없이 만든 압축: 한글 이름을 다시 읽음
+                    try:
+                        zi.filename = zi.filename.encode("cp437").decode("utf-8")
+                    except (UnicodeEncodeError, UnicodeDecodeError):
+                        pass
             for name in z.namelist():                 # 압축 안의 경로가 폴더 밖을 가리키지 않는지 확인
                 target = os.path.realpath(os.path.join(ext, name))
                 if not target.startswith(os.path.realpath(ext) + os.sep) and target != os.path.realpath(ext):
                     raise ValueError(f"잘못된 압축 경로: {name}")
-            z.extractall(ext)
+            z.extractall(ext, members=z.infolist())
         src = _find_root(ext)
 
         # 이전 버전 백업 (코드 파일만, 직전 1개)
