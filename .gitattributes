@@ -1,2 +1,9 @@
-# Auto detect text files and perform LF normalization
 * text=auto
+# bat 파일은 Windows 줄바꿈(CRLF) 유지 (LF면 cmd에서 오작동할 수 있음)
+*.bat text eol=crlf
+*.png binary
+*.jpg binary
+# 배포 zip에는 넣지 않음
+.github export-ignore
+.gitignore export-ignore
+.gitattributes export-ignore

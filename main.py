@@ -53,6 +53,8 @@ try:
     from buffaura.overlay import AuraWindow, ChosenListWindow, JournalOverlay, LoadingAlertWindow
     from buffaura.journal import RuneLibrary
     from buffaura.inputpoll import InputPoller
+    from buffaura import updater
+    from PyQt6.QtCore import QObject, pyqtSignal
     from buffaura.worker import CaptureWorker
 except Exception:  # noqa: BLE001
     err = traceback.format_exc()
@@ -80,15 +82,50 @@ threading.excepthook = lambda a: logging.error("스레드 오류\n%s",
                                                 "".join(traceback.format_exception(a.exc_type, a.exc_value, a.exc_traceback)))
 
 
-def acquire_single_instance() -> bool:
+def acquire_single_instance(wait_seconds: float = 0.0) -> bool:
+    """중복 실행 방지. wait_seconds: 업데이트 후 재실행처럼 이전 프로세스가 끝나길 기다릴 시간."""
     if sys.platform != "win32":
         return True
     import ctypes
 
     k32 = ctypes.windll.kernel32
     global _mutex
-    _mutex = k32.CreateMutexW(None, False, "POE2BuffAura_SingleInstance")
-    return k32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        _mutex = k32.CreateMutexW(None, False, "POE2BuffAura_SingleInstance")
+        if k32.GetLastError() != 183:  # ERROR_ALREADY_EXISTS
+            return True
+        k32.CloseHandle(_mutex)       # 핸들을 들고 있으면 이전 프로세스가 끝나도 계속 '이미 있음'이 됨
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.5)
+
+
+class UpdateHelper(QObject):
+    """업데이트 확인/설치를 백그라운드에서 하고 결과를 GUI 스레드로 전달."""
+
+    checked = pyqtSignal(object, bool)    # (결과 dict 또는 오류 문자열, 사용자가 직접 누른 것인지)
+    progress = pyqtSignal(str)
+    applied = pyqtSignal(object)          # True 성공 / 오류 문자열
+
+    def check(self, manual: bool) -> None:
+        def run():
+            try:
+                self.checked.emit(updater.check_latest(), manual)
+            except Exception as e:  # noqa: BLE001
+                logging.warning("업데이트 확인 실패: %s", e)
+                self.checked.emit(f"{type(e).__name__}: {e}", manual)
+        threading.Thread(target=run, daemon=True).start()
+
+    def apply(self, info: dict) -> None:
+        def run():
+            try:
+                updater.apply_update(info, log=self.progress.emit)
+                self.applied.emit(True)
+            except Exception as e:  # noqa: BLE001
+                logging.exception("업데이트 설치 실패")
+                self.applied.emit(f"{type(e).__name__}: {e}")
+        threading.Thread(target=run, daemon=True).start()
 
 
 class BuffAuraApp:
@@ -114,11 +151,19 @@ class BuffAuraApp:
         self.worker.events.connect(self.on_events)
         self.worker.error.connect(self.on_error)
 
+        self.updater = UpdateHelper()
+        self.updater.checked.connect(self.on_update_checked)
+        self.updater.progress.connect(lambda m: self.tray.showMessage("업데이트", m))
+        self.updater.applied.connect(self.on_update_applied)
+        self._update_info: dict | None = None
+        self._updating = False
+
         self.tray = QSystemTrayIcon(self._tray_icon())
         self.tray.setToolTip("POE2 Buff Aura")
         self.menu = QMenu()
         self.tray.setContextMenu(self.menu)
         self.tray.activated.connect(self._tray_activated)
+        self.tray.messageClicked.connect(self._tray_message_clicked)
         self._build_windows()
         self._build_menu()
         self.tray.show()
@@ -142,7 +187,9 @@ class BuffAuraApp:
             self.tray.showMessage("POE2 Buff Aura 실행됨",
                                   "작업 표시줄 오른쪽 트레이(^ 안쪽)의 아이콘을 우클릭하면 설정 메뉴가 열립니다.\n"
                                   "오버레이는 버프가 켜져 있고 POE2 창이 활성일 때만 보입니다.")
-        logging.info("시작 완료: 버프 %d개", len(self.windows))
+        logging.info("시작 완료: 버프 %d개, 버전 %s", len(self.windows), updater.current_version())
+        if self.cfg["auto_update_check"] and time.time() - float(self.cfg["last_update_check"]) > 20 * 3600:
+            QTimer.singleShot(8000, lambda: self.updater.check(manual=False))
 
     # ------------------------------------------------------------------ UI 구성
     def _tray_icon(self) -> QIcon:
@@ -200,7 +247,7 @@ class BuffAuraApp:
     def _build_menu(self) -> None:
         m = self.menu
         m.clear()
-        title = QAction("POE2 Buff Aura", m)
+        title = QAction(f"POE2 Buff Aura v{updater.current_version()}", m)
         title.setEnabled(False)
         m.addAction(title)
         m.addSeparator()
@@ -310,6 +357,14 @@ class BuffAuraApp:
         a = QAction("디버그 캡처 저장 (지금 화면)", m)
         a.triggered.connect(self.worker.request_debug_dump)
         m.addAction(a)
+        a = QAction("업데이트 확인…", m)
+        a.triggered.connect(lambda: self.updater.check(manual=True))
+        a.setEnabled(not self._updating)
+        m.addAction(a)
+        a = QAction("시작할 때 업데이트 자동 확인", m, checkable=True)
+        a.setChecked(bool(self.cfg["auto_update_check"]))
+        a.triggered.connect(lambda v: self.set_global("auto_update_check", bool(v)))
+        m.addAction(a)
         a = QAction("설정 다시 불러오기", m)
         a.triggered.connect(self.reload_all)
         m.addAction(a)
@@ -410,6 +465,59 @@ class BuffAuraApp:
             scr = next(iter(self.windows.values())).screen()
         scr = scr or self.app.primaryScreen()
         self.load_win.place(scr.geometry())
+
+    # ---------------------------------------------------------------- 업데이트
+    def on_update_checked(self, res, manual: bool) -> None:
+        self.cfg["last_update_check"] = time.time()
+        self.cfg.save()
+        if isinstance(res, str):
+            if manual:
+                QMessageBox.warning(None, "업데이트 확인", f"업데이트를 확인하지 못했습니다.\n인터넷 연결을 확인하세요.\n\n{res}")
+            return
+        if not res.get("newer"):
+            if manual:
+                QMessageBox.information(None, "업데이트 확인", f"최신 버전입니다. (v{res['current']})")
+            return
+        self._update_info = res
+        if manual:
+            self._ask_update()
+        else:
+            self.tray.showMessage("새 버전이 있습니다", f"v{res['current']} → v{res['version']}\n이 알림을 누르거나 트레이 메뉴 → 업데이트 확인")
+
+    def _tray_message_clicked(self) -> None:
+        if self._update_info and not self._updating:
+            self._ask_update()
+
+    def _ask_update(self) -> None:
+        info = self._update_info
+        notes = info.get("notes") or "(변경 내용 없음)"
+        if len(notes) > 900:
+            notes = notes[:900] + "…"
+        box = QMessageBox(QMessageBox.Icon.Question, "업데이트",
+                          f"새 버전이 있습니다: v{info['current']} → v{info['version']}\n\n{notes}\n\n"
+                          "지금 업데이트할까요? 설정과 학습된 데이터는 그대로 유지되고, 끝나면 자동으로 다시 실행됩니다.")
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        box.button(QMessageBox.StandardButton.Yes).setText("업데이트")
+        box.button(QMessageBox.StandardButton.No).setText("나중에")
+        box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        if box.exec() == QMessageBox.StandardButton.Yes:
+            self._updating = True
+            self._build_menu()
+            self.tray.showMessage("업데이트", f"v{info['version']} 설치를 시작합니다.")
+            self.updater.apply(info)
+
+    def on_update_applied(self, res) -> None:
+        self._updating = False
+        if res is True:
+            logging.info("업데이트 완료 → 다시 실행")
+            try:
+                updater.restart_app()
+            except Exception as e:  # noqa: BLE001
+                QMessageBox.warning(None, "업데이트", f"업데이트는 끝났지만 자동 재실행에 실패했습니다. 직접 다시 실행해 주세요.\n{e}")
+            self.quit()
+        else:
+            self._build_menu()
+            QMessageBox.warning(None, "업데이트", f"업데이트에 실패했습니다. 기존 버전은 그대로입니다.\n\n{res}")
 
     def start_register(self) -> None:
         self.worker.request_frame()
@@ -519,6 +627,8 @@ class BuffAuraApp:
                 self._learned_pending.add(arg)
             elif kind == "journal_commit" and self.list_win is not None:
                 self.list_win.flash("기록: " + ", ".join(arg))
+            elif kind == "journal_replace" and self.list_win is not None:
+                self.list_win.flash("선택 변경: " + ", ".join(arg[0]) + " → " + ", ".join(arg[1]))
             elif kind == "journal_undo" and self.list_win is not None:
                 self.list_win.flash("마지막 선택 취소" + (f": {', '.join(arg)}" if arg else " (기록 없음)"))
             elif kind == "journal_reset" and self.list_win is not None:
@@ -538,7 +648,7 @@ class BuffAuraApp:
 
 
 def main() -> None:
-    if not acquire_single_instance():
+    if not acquire_single_instance(wait_seconds=15.0 if "--after-update" in sys.argv else 0.0):
         message_box("이미 실행 중입니다.\n작업 표시줄 오른쪽 트레이(^ 안쪽)에서 아이콘을 찾아 보세요.")
         return
     app = QApplication(sys.argv)

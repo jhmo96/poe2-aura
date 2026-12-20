@@ -40,6 +40,8 @@ DEFAULT_CONFIG = {
     "opacity": 1.0,
     "sound_enabled": True,
     "debug_logging": False,
+    "auto_update_check": True,
+    "last_update_check": 0,
     "colors": DEFAULT_COLORS,
     "missing_mode": "hide",
     "loading": {},

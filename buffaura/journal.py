@@ -33,8 +33,9 @@ DEFAULT_JOURNAL = {
     "strip_x": [50, 545],
     "match_threshold": 0.6,
     "commit_window": 1.5,
-    "tiers": {"풍요": "SS", "권능": "S", "죽음": "S", "유대": "S", "시간": "A", "서약": "A", "부활": "A"},
-    "tier_colors": {"SS": "#FFD54A", "S": "#FF9E80", "A": "#80D8FF", "": "#C8C8C8"},
+    "tiers": {"풍요": "SS", "권능": "S", "죽음": "S", "유대": "S", "시간": "A", "서약": "A", "부활": "A",
+              "영혼": "C"},
+    "tier_colors": {"SS": "#FFD54A", "S": "#FF9E80", "A": "#80D8FF", "C": "#9AA0A6", "": "#C8C8C8"},
     "list_x": 600,
     "list_y": 100,
     "list_icon": 34,
@@ -371,31 +372,53 @@ def roi_rect(cfg: dict, game_rect: tuple[int, int, int, int]) -> tuple[int, int,
 # 선택 기록
 # ---------------------------------------------------------------------------
 class SelectionTracker:
-    """일지가 열린 상태에서 줄을 클릭하고 곧 일지가 닫히면, 그 줄의 장식 룬을 '선택함'으로 기록."""
+    """일지가 열린 상태에서 줄을 클릭하고 곧 일지가 닫히면, 그 줄의 장식 룬을 '선택함'으로 기록.
+
+    같은 유적 창(모든 줄의 룬 무늬와 노란 장식 위치까지 동일)에서 다시 고르면
+    이전 선택을 지우고 새 선택으로 바꾼다 (마음을 바꾼 경우).
+    """
 
     def __init__(self, commit_window: float = 1.5):
         self.commit_window = commit_window
         self.entries: list[list[str]] = []      # 선택 1번 = 장식 룬 목록 1개
-        self.pending: tuple[float, list[str]] | None = None
+        self.sigs: list = []                    # 각 선택이 나온 유적 창의 지문 (없으면 None)
+        self.pending: tuple | None = None       # (클릭 시각, 장식 룬, 창 지문)
+        self.last_replaced: list[str] | None = None
         self._closed_frames = 0
         self.open = False
 
-    def chosen(self) -> list[str]:
+    def chosen(self, exclude_sig=None) -> list[str]:
+        """선택한 룬 목록. exclude_sig: 이 유적 창에서 고른 것은 빼고 (같은 창을 다시 열었을 때 중복 표시 방지)"""
         out: list[str] = []
-        for e in self.entries:
+        for e, sg in zip(self.entries, self.sigs):
+            if exclude_sig is not None and sg == exclude_sig:
+                continue
             for r in e:
                 if r not in out:
                     out.append(r)
         return out
 
-    def on_click(self, t: float, sx: int, sy: int, rows_screen: list[tuple[int, int, int, int, list[str]]]) -> bool:
+    def on_click(self, t: float, sx: int, sy: int, rows_screen: list[tuple[int, int, int, int, list[str]]],
+                 sig=None) -> bool:
         if not self.open:
             return False
         for x0, y0, x1, y1, runes in rows_screen:
             if x0 <= sx <= x1 and y0 <= sy < y1:
-                self.pending = (t, runes)
+                self.pending = (t, runes, sig)
                 return True
         return False
+
+    def _commit(self, runes: list[str], sig) -> list[str] | None:
+        if not runes:
+            return None
+        self.last_replaced = None
+        if sig is not None and sig in self.sigs:
+            i = len(self.sigs) - 1 - self.sigs[::-1].index(sig)     # 같은 창에서 고른 가장 최근 선택
+            self.last_replaced = self.entries.pop(i)
+            self.sigs.pop(i)
+        self.entries.append(list(runes))
+        self.sigs.append(sig)
+        return list(runes)
 
     def on_frame(self, now: float, is_open: bool, switched: bool = False) -> list[str] | None:
         """프레임마다 호출. 선택이 확정되면 그 룬 목록을 반환.
@@ -411,26 +434,26 @@ class SelectionTracker:
                 self.open = False
         if self.pending is None:
             return None
-        t, runes = self.pending
+        t, runes, sig = self.pending
         if switched and now - t <= self.commit_window + 0.3:
             self.pending = None
-            if runes:
-                self.entries.append(list(runes))
-                return list(runes)
-            return None
+            return self._commit(runes, sig)
         if not self.open:
             self.pending = None
-            if now - t <= self.commit_window + 0.3 and runes:
-                self.entries.append(list(runes))
-                return list(runes)
+            if now - t <= self.commit_window + 0.3:
+                return self._commit(runes, sig)
             return None
         if now - t > self.commit_window:
             self.pending = None                  # 클릭했지만 일지가 안 닫힘 → 선택 아님
         return None
 
     def undo(self) -> list[str] | None:
-        return self.entries.pop() if self.entries else None
+        if not self.entries:
+            return None
+        self.sigs.pop()
+        return self.entries.pop()
 
     def reset(self) -> None:
         self.entries.clear()
+        self.sigs.clear()
         self.pending = None

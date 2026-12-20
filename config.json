@@ -20,7 +20,7 @@
   "occlusion_hold": 1.0,
   "opacity": 1.0,
   "sound_enabled": true,
-  "debug_logging": false,
+  "missing_mode": "hide",
   "colors": [
     {
       "above": 10,
@@ -47,7 +47,6 @@
       "blink": true
     }
   ],
-  "missing_mode": "hide",
   "loading": {
     "enabled": false,
     "text": "격노 주얼 스왑",
@@ -140,5 +139,6 @@
         "sound_file": ""
       }
     }
-  ]
+  ],
+  "debug_logging": false
 }

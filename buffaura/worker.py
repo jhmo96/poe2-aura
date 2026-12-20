@@ -250,6 +250,7 @@ class CaptureWorker(QThread):
 
         rows_screen, cells_out, is_open, roi_rect = [], [], False, None
         switched = False
+        cur_sig = None
         if jcfg.get("enabled", True) and self.rune_lib is not None and not is_loading:
             jl, jt, jw, jh, js = journal.roi_rect(jcfg, game_rect)
             cap_time = time.monotonic()
@@ -278,7 +279,6 @@ class CaptureWorker(QThread):
             stable = bool(rows)
             is_open = len(rows) > 0
             roi_rect = (jl, jt, jw, jh)
-            chosen = set(sel.chosen())
             rows_debug = [[(c.name or "?", "★" if c.highlighted else "", "보류" if c.pending else "") for c in r.cells]
                           for r in rows]
             if switched:
@@ -299,8 +299,14 @@ class CaptureWorker(QThread):
                     "rect": (jl + r.x0, jt + r.y0, jl + r.x1, jt + r.y1),
                     "cells": [(jl + c.x, jt + c.y, c.w, c.h, c.highlighted, c.name,
                                stable and c.highlighted and not c.pending and bool(c.name)) for c in r.cells],
+                    "pending": any(c.pending for c in r.cells),
                     "runes_key": kt,
                 }
+            # 유적 창 지문: 모든 줄의 룬 무늬 + 노란 장식 위치 (모든 칸을 다 읽었을 때만)
+            if self._session_rows and not any(v["pending"] for v in self._session_rows.values()):
+                cur_sig = tuple(tuple((c[5], c[4]) for c in v["cells"]) for _, v in sorted(self._session_rows.items()))
+            # 같은 창을 다시 열었으면 그 창에서 고른 룬은 '중복'으로 보지 않음
+            chosen = set(sel.chosen(exclude_sig=cur_sig))
             if rows:
                 # 이번 프레임에 안 보인 줄(마우스를 올려 강조된 줄 등)은 기억해 둔 내용으로 채움
                 for sk, info in sorted(self._session_rows.items()):
@@ -327,7 +333,7 @@ class CaptureWorker(QThread):
         if is_open:
             self._last_rows_screen, self._last_open_time = rows_screen, now
             self._last_rows_debug = rows_debug
-            self._rows_hist.append((cap_time, rows_screen, roi, (jl, jt), js))
+            self._rows_hist.append((cap_time, rows_screen, roi, (jl, jt), js, cur_sig))
             self._rows_hist = self._rows_hist[-8:]
             summary = (len(rows_screen), tuple(tuple(r[4]) for r in rows_screen))
             if summary != self._journal_log_state:
@@ -342,15 +348,15 @@ class CaptureWorker(QThread):
             before = [h for h in self._rows_hist if h[0] <= t]
             if not before or t - before[-1][0] > 0.35:
                 continue
-            cap_t, rows_at, roi_at, origin_at, scale_at = before[-1]
-            hit = sel.on_click(t, x, y, rows_at)
+            cap_t, rows_at, roi_at, origin_at, scale_at, sig_at = before[-1]
+            hit = sel.on_click(t, x, y, rows_at, sig_at)
             if hit:
                 runes = sel.pending[1] if sel.pending else []
                 if not runes:
                     # 기억이 비어 있으면 그 화면에서 그 줄을 바로 다시 읽음
                     runes = self._reread_row(jcfg, x, y, roi_at, origin_at, scale_at)
                     if runes:
-                        sel.pending = (sel.pending[0], runes)
+                        sel.pending = (sel.pending[0], runes, sel.pending[2])
                         dlog("  (클릭 직전 화면에서 다시 읽음)")
                 dlog("일지 줄 클릭 (%d, %d) → 장식 룬 %s", x, y, runes)
                 if not runes and dbg:
@@ -373,7 +379,11 @@ class CaptureWorker(QThread):
         had_pending = sel.pending is not None
         done = sel.on_frame(now, is_open, switched)
         if done:
-            evs.append(("journal_commit", done))
+            if sel.last_replaced is not None:
+                evs.append(("journal_replace", (sel.last_replaced, done)))
+                dlog("같은 유적 창에서 다시 선택: %s → %s", sel.last_replaced, done)
+            else:
+                evs.append(("journal_commit", done))
             dlog("선택 기록: %s (%s)", done, "다른 일지로 바뀜" if switched else "일지 닫힘")
         elif had_pending and sel.pending is None:
             dlog("클릭했지만 선택으로 보지 않음 (일지가 %.1f초 안에 닫히지 않았거나 장식 룬 없음)", sel.commit_window)
