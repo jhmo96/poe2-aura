@@ -1,0 +1,436 @@
+"""탐험 룬 일지 분석.
+
+일지는 화면 왼쪽에 고정. 줄마다 룬 칸이 일정 간격(1080p 기준 x=57부터 40.5px)으로 3~10개 놓인다.
+- 칸 위쪽 바로 위에 노란 뾰족 장식 3개가 있으면 '적용될 룬'
+- 룬 무늬는 일지에서 잘라 둔 샘플(assets/runes/<이름>/*.png)과 비교해 알아낸다
+- 처음 보는 무늬는 자동으로 '룬_새NN' 으로 등록해서 중복 체크에 쓴다
+"""
+from __future__ import annotations
+
+import glob
+import os
+import threading
+import time
+from dataclasses import dataclass, field
+
+import cv2
+import numpy as np
+
+from .config import ASSETS_DIR
+from .imgio import imread, imwrite
+
+REF = 1080.0
+
+DEFAULT_JOURNAL = {
+    "enabled": True,
+    # 1080p 기준, 게임 화면 왼쪽 위 기준 좌표
+    "roi": [40, 90, 560, 760],
+    "x0": 57,
+    "pitch": 40.5,
+    "cell_w": 33,
+    "cell_h": 32,
+    "max_cells": 10,
+    "strip_x": [50, 545],
+    "match_threshold": 0.6,
+    "commit_window": 1.5,
+    "tiers": {"풍요": "SS", "권능": "S", "죽음": "S", "유대": "S", "시간": "A", "서약": "A", "부활": "A"},
+    "tier_colors": {"SS": "#FFD54A", "S": "#FF9E80", "A": "#80D8FF", "": "#C8C8C8"},
+    "list_x": 600,
+    "list_y": 100,
+    "list_icon": 34,
+    "list_visible": True,
+    "undo_key": "F9",
+    "reset_key": "F10",
+    "reset_on_detonate": True,     # 탐험 기폭(남은 폭발물 0 + 설치 취소 화살표 꺼짐) 때 초기화
+    "reset_on_loading": False,     # 로딩 화면마다 초기화 (은신처 다녀오면 지워지므로 기본 끔)
+}
+
+
+@dataclass
+class Cell:
+    x: int
+    y: int
+    w: int
+    h: int
+    highlighted: bool
+    name: str = ""
+    score: float = 0.0
+    pending: bool = False      # 새로 바뀐 칸: 이번 프레임은 읽기 보류 (다음 프레임에 깨끗한 화면으로 읽음)
+
+
+@dataclass
+class Row:
+    y0: int          # 클릭 영역 위
+    y1: int          # 클릭 영역 아래
+    x0: int
+    x1: int
+    cells: list[Cell] = field(default_factory=list)
+
+    def runes(self) -> list[str]:
+        return [c.name for c in self.cells if c.highlighted and c.name]
+
+
+# ---------------------------------------------------------------------------
+# 무늬 비교
+# ---------------------------------------------------------------------------
+def ink_map(big_bgr: np.ndarray, s: float = 1.0) -> np.ndarray:
+    """칸(테두리 ±2px 포함) 이미지 → 양피지와 색이 다른 정도(0~120). 파란 테두리는 제외."""
+    m = max(3, int(round(5 * s)))
+    inner = big_bgr[m:-m, m:-m]
+    if inner.size == 0:
+        return np.zeros((4, 4), np.float32)
+    lab = cv2.cvtColor(inner, cv2.COLOR_BGR2LAB).astype(np.float32)
+    band = np.concatenate([lab[:2].reshape(-1, 3), lab[-2:].reshape(-1, 3),
+                           lab[:, :2].reshape(-1, 3), lab[:, -2:].reshape(-1, 3)])
+    bg = np.median(band, axis=0)
+    d = np.linalg.norm(lab - bg, axis=2)
+    px = inner.astype(np.int16)
+    b, g, r = px[..., 0], px[..., 1], px[..., 2]
+    blue = (r < g - 10) & (b > r + 25)               # 파란 테두리 (보라 잉크는 R > G)
+    d[blue] = 0
+    if abs(s - 1.0) > 1e-3:                          # 다른 해상도는 1080p 크기로 맞춤
+        d = cv2.resize(d, (int(round(d.shape[1] / s)), int(round(d.shape[0] / s))), interpolation=cv2.INTER_AREA)
+    return np.clip(d, 0, 120).astype(np.float32)
+
+
+def similarity(a: np.ndarray, b: np.ndarray) -> float:
+    """위치가 2~3px 어긋나도 되도록 한쪽 가장자리를 깎아 다른 쪽에서 찾는다."""
+    t = a[3:-3, 3:-3]
+    if t.shape[0] > b.shape[0] or t.shape[1] > b.shape[1] or t.std() < 1e-3 or b.std() < 1e-3:
+        return 0.0
+    return float(cv2.matchTemplate(b, t, cv2.TM_CCOEFF_NORMED).max())
+
+
+class RuneLibrary:
+    def __init__(self, root: str | None = None, threshold: float = 0.6):
+        self.root = root or os.path.join(ASSETS_DIR, "runes")
+        self.threshold = threshold
+        self._lock = threading.Lock()
+        self.samples: list[tuple[str, np.ndarray, str]] = []   # (이름, ink map, 파일)
+        self.icons: dict[str, str] = {}                        # 이름 → 대표 이미지 파일
+        self._cache: dict[bytes, tuple[str, float]] = {}
+        self.reload()
+
+    def reload(self) -> None:
+        samples, icons = [], {}
+        for d in sorted(glob.glob(os.path.join(self.root, "*"))):
+            if not os.path.isdir(d):
+                continue
+            name = os.path.basename(d)
+            for f in sorted(glob.glob(os.path.join(d, "*.png"))):
+                img = imread(f)
+                if img is None:
+                    continue
+                samples.append((name, ink_map(img), f))
+                icons.setdefault(name, f)
+        with self._lock:
+            self.samples, self.icons = samples, icons
+            self._cache.clear()
+
+    def _next_auto_name(self) -> str:
+        n = 1
+        names = {s[0] for s in self.samples}
+        while f"룬_새{n:02d}" in names:
+            n += 1
+        return f"룬_새{n:02d}"
+
+    def identify(self, big_bgr: np.ndarray, s: float = 1.0, learn: bool = True) -> tuple[str, float]:
+        key = cv2.resize(big_bgr, (12, 12), interpolation=cv2.INTER_AREA).tobytes()
+        with self._lock:
+            hit = self._cache.get(key)
+        if hit:
+            return hit
+        m = ink_map(big_bgr, s)
+        with self._lock:
+            best: dict[str, float] = {}
+            for name, ref, _ in self.samples:
+                sc = max(similarity(m, ref), similarity(ref, m))
+                if sc > best.get(name, -1):
+                    best[name] = sc
+        name, score = (max(best.items(), key=lambda kv: kv[1]) if best else ("", 0.0))
+        if score < self.threshold:
+            if not learn or float(m.max()) < 30:     # 무늬가 거의 없으면 칸이 아님
+                return "", score
+            name = self._next_auto_name()
+            folder = os.path.join(self.root, name)
+            os.makedirs(folder, exist_ok=True)
+            path = os.path.join(folder, f"auto_{int(time.time() * 1000)}.png")
+            imwrite(path, big_bgr if abs(s - 1) < 1e-3 else cv2.resize(
+                big_bgr, (int(round(big_bgr.shape[1] / s)), int(round(big_bgr.shape[0] / s))), interpolation=cv2.INTER_AREA))
+            with self._lock:
+                self.samples.append((name, ink_map(imread(path)), path))
+                self.icons.setdefault(name, path)
+            score = 1.0
+        with self._lock:
+            if len(self._cache) > 500:
+                self._cache.clear()
+            self._cache[key] = (name, score)
+        return name, score
+
+
+# ---------------------------------------------------------------------------
+# 일지 화면 분석
+# ---------------------------------------------------------------------------
+def _lum(img: np.ndarray) -> np.ndarray:
+    return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
+
+
+def _dark_line(L: np.ndarray, x: int, y0: int, y1: int) -> float:
+    """세로 x 줄이 양옆보다 얼마나 어두운가 (칸 테두리면 크게 나옴)."""
+    H, W = L.shape
+    best = 0.0
+    for c in (x - 2, x - 1, x, x + 1, x + 2):
+        if c - 2 < 0 or c + 2 >= W:
+            continue
+        col = L[y0:y1, c].mean()
+        side = (L[y0:y1, c - 2].mean() + L[y0:y1, c + 2].mean()) / 2
+        best = max(best, side - col)
+    return best
+
+
+def _blue_line(img: np.ndarray, x: int, y0: int, y1: int) -> bool:
+    """파란 테두리(현재 선택 중인 룬 칸)가 x 근처 세로로 이어지는지."""
+    H, W = img.shape[:2]
+    best = 0.0
+    for c in range(max(0, x - 2), min(W, x + 3)):
+        col = img[y0:y1, c].astype(np.int16)
+        if col.size:
+            best = max(best, float(((col[:, 0] - col[:, 2]) > 35).mean()))
+    return best >= 0.6
+
+
+def _yellow(img: np.ndarray) -> np.ndarray:
+    p = img.astype(np.int16)
+    b, g, r = p[..., 0], p[..., 1], p[..., 2]
+    return (r > 185) & (g > 165) & (r - b > 40)
+
+
+def _fingerprint(big_bgr: np.ndarray, s: float) -> np.ndarray | None:
+    """칸 무늬 위쪽 절반의 잉크 지도 ('지문').
+
+    - 배경색은 위쪽·좌우 가장자리에서만 추정 (아래쪽에 그린 중복·티어 표시의 영향 없음)
+    - 파란 테두리는 뺌
+    """
+    m = max(3, int(round(5 * s)))
+    inner = big_bgr[m:-m, m:-m]
+    top = inner[: int(inner.shape[0] * 0.50)]
+    if top.shape[0] < 6 or top.shape[1] < 8:
+        return None
+    lab = cv2.cvtColor(top, cv2.COLOR_BGR2LAB).astype(np.float32)
+    band = np.concatenate([lab[:2].reshape(-1, 3), lab[:, :2].reshape(-1, 3), lab[:, -2:].reshape(-1, 3)])
+    d = np.linalg.norm(lab - np.median(band, axis=0), axis=2)
+    p = top.astype(np.int16)
+    d[(p[..., 2] < p[..., 1] - 10) & (p[..., 0] > p[..., 2] + 25)] = 0
+    if abs(s - 1.0) > 1e-3:
+        d = cv2.resize(d, (int(round(d.shape[1] / s)), int(round(d.shape[0] / s))), interpolation=cv2.INTER_AREA)
+    return np.clip(d, 0, 120).astype(np.float32)
+
+
+def _fp_sim(a, b) -> float:
+    """같은 칸이면 1에 가깝고(2px 어긋나도 0.98), 다른 룬이면 0.6 이하."""
+    if a is None or b is None or a.shape != b.shape:
+        return 0.0
+    if a.max() < 25 and b.max() < 25:
+        return 1.0                          # 둘 다 위쪽이 거의 비어 있음
+    best = 0.0
+    for x, y in ((a, b), (b, a)):
+        t = x[2:-2, 3:-3]
+        if t.size and t.std() > 1e-3 and y.std() > 1e-3:
+            best = max(best, float(cv2.matchTemplate(y, t, cv2.TM_CCOEFF_NORMED).max()))
+    return best
+
+
+FP_SAME = 0.8
+
+
+def analyze(roi: np.ndarray, cfg: dict, s: float, lib: RuneLibrary | None, cache: dict | None = None,
+            stats: dict | None = None) -> list[Row]:
+    """roi: 게임 화면에서 cfg['roi'] 영역을 잘라낸 이미지 (s = 게임 높이 / 1080)."""
+    rx0 = cfg["roi"][0] * s
+    x0 = cfg["x0"] * s - rx0
+    pitch = cfg["pitch"] * s
+    cw, ch = cfg["cell_w"] * s, cfg["cell_h"] * s
+    L = _lum(roi)
+    H, W = L.shape
+
+    # 1) 첫 칸 왼쪽 테두리(어두운 세로선)가 있는 줄 찾기
+    xs = int(round(x0))
+    if xs + 3 >= W:
+        return []
+    # 1px 테두리가 위치에 따라 x±1~2 사이를 오가므로, 여러 열 중 가장 뚜렷한 쪽을 쓴다
+    score = np.zeros(H, np.float32)
+    for c in range(xs - 2, xs + 3):
+        if c - 3 < 0 or c + 3 >= W:
+            continue
+        score = np.maximum(score, (L[:, c - 3] + L[:, c + 3]) / 2 - L[:, c])
+    vdark = score > 28
+    # 칸 위쪽 가로 테두리: 테두리(어두움) 바로 아래가 밝은 양피지
+    cx0, cx1 = xs + int(4 * s), xs + int(cw) - int(4 * s)
+    hmean = L[:, cx0:cx1].mean(axis=1)
+    rows_top: list[int] = []
+    chi = int(round(ch))
+    def is_top(yy: int) -> bool:
+        # 위쪽 테두리 = 가는 어두운 가로줄이고, 바로 아래부터 밝은 양피지가 시작됨
+        return (hmean[yy] <= hmean[yy - 1] and hmean[yy] <= hmean[yy + 1]
+                and hmean[yy + 2] > 165 and hmean[yy + 2] - hmean[yy] > 40)
+
+    y = 2
+    while y < H - chi:
+        if is_top(y):
+            best = y
+            frac = vdark[best + 3:best + chi - 3].mean() if chi > 8 else 0
+            if frac >= 0.75:
+                rows_top.append(best)
+                y = best + chi
+                continue
+        y += 1
+
+    yel = _yellow(roi)
+    rows: list[Row] = []
+    for i, top in enumerate(rows_top):
+        yb0, yb1 = top + int(4 * s), top + int(ch) - int(4 * s)
+        cells: list[Cell] = []
+        for k in range(int(cfg["max_cells"])):
+            cx = int(round(x0 + k * pitch))
+            if cx + int(cw) + 3 >= W:
+                break
+            xr = cx + int(round(cw)) - 1
+            left_ok = _dark_line(L, cx, yb0, yb1) >= 30 or _blue_line(roi, cx + int(3 * s), yb0, yb1)
+            right_ok = _dark_line(L, xr, yb0, yb1) >= 30 or _blue_line(roi, xr - int(3 * s), yb0, yb1)
+            if not (left_ok and right_ok):
+                break                                  # 칸이 더 없음
+            # 노란 장식: 칸 위 4~7px 띠에서 왼쪽/가운데/오른쪽 세 곳 모두 노란 점
+            sy0, sy1 = max(0, top - int(round(7 * s))), max(0, top - int(round(3 * s)))
+            band = yel[sy0:sy1, cx + int(2 * s):cx + int(cw) - int(2 * s)]
+            hl = False
+            if band.size:
+                thirds = np.array_split(band, 3, axis=1)
+                hl = all(t.sum() >= 2 for t in thirds)
+            cell = Cell(cx, top, int(round(cw)), int(round(ch)), hl)
+            # 칸은 화면 위치로 기억 (줄 인식이 흔들리거나 한 줄이 잠깐 빠져도 같은 칸을 찾음)
+            key = (top, k)
+            if cache is not None and key not in cache:
+                for dy in (1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6):
+                    if (top + dy, k) in cache:
+                        key = (top + dy, k)
+                        break
+            m2 = int(round(2 * s))
+            big = roi[max(0, top - m2):top + int(round(ch)) + m2 + 1, max(0, cx - m2):cx + int(round(cw)) + m2 + 1]
+            if cache is None:
+                if lib is not None:
+                    cell.name, cell.score = lib.identify(big, s, learn=hl)
+            else:
+                fp = _fingerprint(big, s)
+                ent = cache.get(key)
+                if ent and ent.get("name") is not None and _fp_sim(fp, ent["fp"]) >= FP_SAME:
+                    # 같은 내용(반짝임 정도의 변화 포함): 처음 읽은 결과 유지, 장식은 한 번 확인되면 유지
+                    cell.name, cell.score = ent["name"], ent["score"]
+                    cell.highlighted = ent["hl"] = ent["hl"] or hl
+                elif (ent and ent.get("pend") is not None and lib is not None
+                      and (_fp_sim(fp, ent["pend"]) >= FP_SAME or ent.get("pend_n", 0) >= 3)):
+                    # 바뀐 걸 확인한 다음 프레임(이전 표시가 지워진 화면)에 읽음. 계속 흔들리면 3프레임 뒤 그냥 읽음
+                    cell.name, cell.score = lib.identify(big, s, learn=hl)
+                    cache[key] = {"fp": fp, "name": cell.name, "score": cell.score, "hl": hl or ent.get("hl", False),
+                                  "pend": None}
+                    cell.highlighted = cache[key]["hl"]
+                else:
+                    if ent and ent.get("name") is not None and stats is not None:
+                        stats["changed"] = stats.get("changed", 0) + 1
+                        stats.setdefault("changed_rows", set()).add(top)
+                    n = (ent.get("pend_n", 0) + 1) if ent and ent.get("pend") is not None else 0
+                    was_pending = bool(ent and ent.get("pend") is not None)
+                    cache[key] = {"fp": None, "name": None, "score": 0.0,
+                                  "hl": hl or (was_pending and bool(ent.get("hl"))), "pend": fp, "pend_n": n}
+                    cell.pending = True
+            cells.append(cell)
+        if not cells:
+            continue
+        # 클릭 영역: 장식 포함 칸 위쪽 ~ 다음 줄 직전 (마지막 줄은 띠가 끝나는 곳까지)
+        y_click0 = top - int(round(8 * s))
+        if i + 1 < len(rows_top):
+            y_click1 = rows_top[i + 1] - int(round(8 * s))
+        else:
+            probe_x = int(round(cfg["strip_x"][1] * s - rx0 - 60 * s))
+            yy = top + int(ch)
+            while yy < H - 2 and not (L[yy, probe_x] < 95 and L[yy + 1, probe_x] < 95):
+                yy += 1
+            y_click1 = yy
+        rows.append(Row(y_click0, y_click1, int(round(cfg["strip_x"][0] * s - rx0)),
+                        int(round(cfg["strip_x"][1] * s - rx0)), cells))
+    return rows
+
+
+def roi_rect(cfg: dict, game_rect: tuple[int, int, int, int]) -> tuple[int, int, int, int, float]:
+    gx, gy, gw, gh = game_rect
+    s = gh / REF
+    x0, y0, x1, y1 = cfg["roi"]
+    return gx + int(x0 * s), gy + int(y0 * s), int((x1 - x0) * s), int((y1 - y0) * s), s
+
+
+# ---------------------------------------------------------------------------
+# 선택 기록
+# ---------------------------------------------------------------------------
+class SelectionTracker:
+    """일지가 열린 상태에서 줄을 클릭하고 곧 일지가 닫히면, 그 줄의 장식 룬을 '선택함'으로 기록."""
+
+    def __init__(self, commit_window: float = 1.5):
+        self.commit_window = commit_window
+        self.entries: list[list[str]] = []      # 선택 1번 = 장식 룬 목록 1개
+        self.pending: tuple[float, list[str]] | None = None
+        self._closed_frames = 0
+        self.open = False
+
+    def chosen(self) -> list[str]:
+        out: list[str] = []
+        for e in self.entries:
+            for r in e:
+                if r not in out:
+                    out.append(r)
+        return out
+
+    def on_click(self, t: float, sx: int, sy: int, rows_screen: list[tuple[int, int, int, int, list[str]]]) -> bool:
+        if not self.open:
+            return False
+        for x0, y0, x1, y1, runes in rows_screen:
+            if x0 <= sx <= x1 and y0 <= sy < y1:
+                self.pending = (t, runes)
+                return True
+        return False
+
+    def on_frame(self, now: float, is_open: bool, switched: bool = False) -> list[str] | None:
+        """프레임마다 호출. 선택이 확정되면 그 룬 목록을 반환.
+
+        switched: 일지가 닫히지 않고 바로 다른 일지로 바뀐 경우 (선택 직후 다음 룬을 바로 연 경우)
+        """
+        if is_open:
+            self._closed_frames = 0
+            self.open = True
+        else:
+            self._closed_frames += 1
+            if self._closed_frames >= 2:
+                self.open = False
+        if self.pending is None:
+            return None
+        t, runes = self.pending
+        if switched and now - t <= self.commit_window + 0.3:
+            self.pending = None
+            if runes:
+                self.entries.append(list(runes))
+                return list(runes)
+            return None
+        if not self.open:
+            self.pending = None
+            if now - t <= self.commit_window + 0.3 and runes:
+                self.entries.append(list(runes))
+                return list(runes)
+            return None
+        if now - t > self.commit_window:
+            self.pending = None                  # 클릭했지만 일지가 안 닫힘 → 선택 아님
+        return None
+
+    def undo(self) -> list[str] | None:
+        return self.entries.pop() if self.entries else None
+
+    def reset(self) -> None:
+        self.entries.clear()
+        self.pending = None

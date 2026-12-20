@@ -1,0 +1,26 @@
+2026-12-20 18:36:06,682 INFO === 시작 (Python 3.14.7, C:\Users\wujustyle\Downloads\POE2_Buff_Aura (14)\POE2_Buff_Aura) ===
+2026-12-20 18:36:07,389 INFO 시작 완료: 버프 0개
+2026-12-20 21:45:15,406 ERROR Traceback (most recent call last):
+  File "C:\Users\wujustyle\Downloads\POE2_Buff_Aura (14)\POE2_Buff_Aura\buffaura\worker.py", line 186, in run
+    jstate = self._journal_step(settings, sct, game_rect, now, is_loading, evs)
+  File "C:\Users\wujustyle\Downloads\POE2_Buff_Aura (14)\POE2_Buff_Aura\buffaura\worker.py", line 224, in _journal_step
+    wimg = cv2.cvtColor(np.asarray(sct.grab({"left": ex, "top": ey, "width": ew, "height": eh})),
+                                   ~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python314\Lib\site-packages\mss\base.py", line 312, in grab
+    img_data_and_maybe_size = self._impl.grab(monitor)
+mss.exception.ScreenShotError: Windows graphics function failed (no error provided): BitBlt
+
+2026-12-21 04:50:28,793 INFO === 시작 (Python 3.14.7, C:\Users\wujustyle\Downloads\POE2_Buff_Aura (14)\POE2_Buff_Aura) ===
+2026-12-21 04:50:29,878 INFO 시작 완료: 버프 0개
+2026-12-21 04:58:22,782 WARNING 한 프레임 처리에 0.81초 걸림 (클릭 판정이 늦어질 수 있음)
+2026-12-21 05:44:28,562 ERROR Traceback (most recent call last):
+  File "C:\Users\wujustyle\Downloads\POE2_Buff_Aura (14)\POE2_Buff_Aura\buffaura\worker.py", line 186, in run
+    jstate = self._journal_step(settings, sct, game_rect, now, is_loading, evs)
+  File "C:\Users\wujustyle\Downloads\POE2_Buff_Aura (14)\POE2_Buff_Aura\buffaura\worker.py", line 224, in _journal_step
+    wimg = cv2.cvtColor(np.asarray(sct.grab({"left": ex, "top": ey, "width": ew, "height": eh})),
+                                   ~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python314\Lib\site-packages\mss\base.py", line 312, in grab
+    img_data_and_maybe_size = self._impl.grab(monitor)
+mss.exception.ScreenShotError: Windows graphics function failed (no error provided): BitBlt
+
+2026-12-21 05:44:29,562 WARNING 한 프레임 처리에 1.04초 걸림 (클릭 판정이 늦어질 수 있음)

@@ -1,0 +1,144 @@
+{
+  "game_window_titles": [
+    "Path of Exile 2"
+  ],
+  "only_when_game_focused": true,
+  "fps": 10,
+  "capture_region": {
+    "x": 0,
+    "y": 0,
+    "w": 1250,
+    "h": 135
+  },
+  "reference_height": 1080,
+  "monitor_index": 1,
+  "text_threshold": 150,
+  "digit_min_score": 0.86,
+  "display_rounding": "ceil",
+  "decimals_below": 5.0,
+  "hide_after": 0.35,
+  "occlusion_hold": 1.0,
+  "opacity": 1.0,
+  "sound_enabled": true,
+  "debug_logging": false,
+  "colors": [
+    {
+      "above": 10,
+      "color": "#4CFF5A",
+      "bold": false,
+      "blink": false
+    },
+    {
+      "above": 5,
+      "color": "#FFE04C",
+      "bold": false,
+      "blink": false
+    },
+    {
+      "above": 3,
+      "color": "#FF9A3C",
+      "bold": true,
+      "blink": false
+    },
+    {
+      "above": 0,
+      "color": "#FF3B3B",
+      "bold": true,
+      "blink": true
+    }
+  ],
+  "missing_mode": "hide",
+  "loading": {
+    "enabled": false,
+    "text": "격노 주얼 스왑",
+    "text_color": "#F6E7C1",
+    "border_color": "#C9A25A",
+    "background_alpha": 150,
+    "font_px": 64,
+    "centered": true,
+    "x": 760,
+    "y": 480,
+    "match_threshold": 0.7,
+    "hide_after": 0.6,
+    "half_width": 560,
+    "from_bottom": 255,
+    "height": 125
+  },
+  "journal": {
+    "enabled": true,
+    "roi": [
+      40,
+      90,
+      560,
+      760
+    ],
+    "x0": 57,
+    "pitch": 40.5,
+    "cell_w": 33,
+    "cell_h": 32,
+    "max_cells": 10,
+    "strip_x": [
+      50,
+      545
+    ],
+    "match_threshold": 0.6,
+    "commit_window": 1.5,
+    "tiers": {
+      "풍요": "SS",
+      "권능": "S",
+      "죽음": "S",
+      "유대": "S",
+      "시간": "A",
+      "서약": "A",
+      "부활": "A"
+    },
+    "tier_colors": {
+      "SS": "#FFD54A",
+      "S": "#FF9E80",
+      "A": "#80D8FF",
+      "": "#C8C8C8"
+    },
+    "list_x": 600,
+    "list_y": 100,
+    "list_icon": 34,
+    "list_visible": true,
+    "undo_key": "F9",
+    "reset_key": "F10",
+    "reset_on_detonate": true,
+    "reset_on_loading": false
+  },
+  "buffs": [
+    {
+      "id": "snowflake",
+      "name": "눈꽃 버프",
+      "enabled": false,
+      "template": "templates/snowflake.png",
+      "display_icon": "templates/snowflake_display.png",
+      "ref_height": 1080,
+      "match_threshold": 0.78,
+      "partial_match": true,
+      "timer_only_match": true,
+      "partial_threshold": 0.86,
+      "partial_grid": 4,
+      "partial_min_parts": 4,
+      "timer": {
+        "require_colon": true,
+        "below_from": 0.95,
+        "below_to": 2.2,
+        "side": 0.35
+      },
+      "overlay": {
+        "x": 860,
+        "y": 700,
+        "size": 64,
+        "layout": "side",
+        "show_bar": true
+      },
+      "alert": {
+        "before_seconds": 3.0,
+        "on_expire": true,
+        "sound_file": ""
+      }
+    }
+  ]
+}
