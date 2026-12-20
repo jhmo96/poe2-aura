@@ -398,6 +398,31 @@ def analyze(roi: np.ndarray, cfg: dict, s: float, lib: RuneLibrary | None, cache
                 best, best_n = t, n
         return best if best_n >= 3 else None
 
+    first = cfg.get("first_row_y", 155) * s - cfg["roi"][1] * s
+
+    # 2-1) 마우스 올린 줄의 금색 테두리 때문에 줄 위치가 몇 px 어긋나게 잡히는 경우가 있다.
+    #      줄은 첫 줄 위치에서 일정한 간격으로 놓이므로, 간격에 맞지 않는 줄은 간격 위치로 다시 맞춘다.
+    if len(rows_top) >= 2:
+        cands = {int(round(47 * s)), int(round(81 * s))}
+        cands |= {b - a for a, b in zip(rows_top, rows_top[1:]) if b - a >= chi + 6}
+        base = first if abs(rows_top[0] - first) <= 8 * s else rows_top[0]
+        tol = 2.5 * s
+        best_p, best_fit = None, -1
+        for p in sorted(cands):
+            fit = sum(1 for t in rows_top if abs((t - base) - round((t - base) / p) * p) <= tol)
+            if fit > best_fit:
+                best_p, best_fit = p, fit
+        if best_p and best_fit >= len(rows_top) - 1 and best_fit < len(rows_top):
+            snapped = []
+            for t in rows_top:
+                g = base + round((t - base) / best_p) * best_p
+                if abs(t - g) > tol:
+                    t2 = find_near(g)
+                    t = t2 if t2 is not None else t
+                if not snapped or t - snapped[-1] >= chi + 6:
+                    snapped.append(t)
+            rows_top = snapped
+
     if rows_top:
         gaps = [b - a for a, b in zip(rows_top, rows_top[1:])]
         pitches = sorted({g for g in gaps if g >= chi + 6}) or [int(round(47 * s)), int(round(81 * s))]
@@ -413,7 +438,6 @@ def analyze(roi: np.ndarray, cfg: dict, s: float, lib: RuneLibrary | None, cache
                         break
             filled.append(b)
         # 첫 줄(일지 맨 위 줄)에 마우스가 있는 경우
-        first = cfg.get("first_row_y", 155) * s - cfg["roi"][1] * s
         if filled[0] - first >= chi + 6:
             for p in pitches:
                 if abs(filled[0] - p - first) <= 4 * s:
