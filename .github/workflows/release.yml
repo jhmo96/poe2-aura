@@ -1,9 +1,11 @@
-# v로 시작하는 태그(예: v1.0.1)를 올리면 자동으로 릴리스와 배포용 zip을 만든다.
+# 릴리스를 만들면(웹에서 Publish 또는 v* 태그 푸시) 배포용 zip을 만들어 그 릴리스에 붙인다.
 name: release
 
 on:
   push:
     tags: ["v*"]
+  release:
+    types: [published]
 
 permissions:
   contents: write
@@ -13,10 +15,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || github.ref }}
 
       - name: 배포용 zip 만들기
         run: |
-          VER="${GITHUB_REF_NAME#v}"
+          TAG="${{ github.event.release.tag_name || github.ref_name }}"
+          VER="${TAG#v}"
           mkdir -p dist/POE2_Buff_Aura
           git archive HEAD | tar -x -C dist/POE2_Buff_Aura
           echo "$VER" > dist/POE2_Buff_Aura/VERSION
@@ -24,5 +29,5 @@ jobs:
 
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ github.event.release.tag_name || github.ref_name }}
           files: dist/POE2_Buff_Aura.zip
-          generate_release_notes: true
