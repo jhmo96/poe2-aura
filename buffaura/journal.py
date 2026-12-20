@@ -329,6 +329,30 @@ def _fp_sim(a, b) -> float:
 FP_SAME = 0.8
 
 
+def _row_spikes(yel: np.ndarray, top: int, s: float, x0: float, pitch: float, cw: float, max_cells: int, W: int) -> list[bool]:
+    """줄의 칸마다 노란 장식(칸 위 3~7px 띠의 왼쪽·가운데·오른쪽 노란 점)이 있는지."""
+    sy0, sy1 = max(0, top - int(round(7 * s))), max(0, top - int(round(3 * s)))
+    out = []
+    for k in range(max_cells):
+        cx = int(round(x0 + k * pitch))
+        if cx + int(cw) + 3 >= W:
+            break
+        band = yel[sy0:sy1, cx + int(2 * s):cx + int(cw) - int(2 * s)]
+        hl = False
+        if band.size:
+            # 마우스 올린 줄의 금색 테두리처럼 칸 너비 전체를 가로지르는 선은 장식이 아니므로 뺀다
+            band = band[band.mean(axis=1) < 0.85]
+            if band.size:
+                thirds = np.array_split(band, 3, axis=1)
+                hl = all(t.sum() >= 2 for t in thirds)
+        out.append(hl)
+    # 장식은 한 줄에 몇 칸뿐이다. 대부분 칸이 장식으로 읽히면 금색 테두리를 잘못 읽은 것 → 이번 화면에서는 장식 없음으로 본다
+    n = sum(out)
+    if (len(out) >= 4 and n == len(out)) or (len(out) >= 5 and n >= 0.6 * len(out)):
+        out = [False] * len(out)
+    return out
+
+
 def analyze(roi: np.ndarray, cfg: dict, s: float, lib: RuneLibrary | None, cache: dict | None = None,
             stats: dict | None = None) -> list[Row]:
     """roi: 게임 화면에서 cfg['roi'] 영역을 잘라낸 이미지 (s = 게임 높이 / 1080)."""
@@ -402,11 +426,15 @@ def analyze(roi: np.ndarray, cfg: dict, s: float, lib: RuneLibrary | None, cache
 
     # 2-1) 마우스 올린 줄의 금색 테두리 때문에 줄 위치가 몇 px 어긋나게 잡히는 경우가 있다.
     #      줄은 첫 줄 위치에서 일정한 간격으로 놓이므로, 간격에 맞지 않는 줄은 간격 위치로 다시 맞춘다.
+    tol = 2.5 * s
+    if len(rows_top) == 1 and 0 < abs(rows_top[0] - first) <= 8 * s:
+        t2 = find_near(first)
+        if t2 is not None:
+            rows_top = [t2]
     if len(rows_top) >= 2:
         cands = {int(round(47 * s)), int(round(81 * s))}
         cands |= {b - a for a, b in zip(rows_top, rows_top[1:]) if b - a >= chi + 6}
         base = first if abs(rows_top[0] - first) <= 8 * s else rows_top[0]
-        tol = 2.5 * s
         best_p, best_fit = None, -1
         for p in sorted(cands):
             fit = sum(1 for t in rows_top if abs((t - base) - round((t - base) / p) * p) <= tol)
@@ -452,6 +480,7 @@ def analyze(roi: np.ndarray, cfg: dict, s: float, lib: RuneLibrary | None, cache
     for i, top in enumerate(rows_top):
         yb0, yb1 = top + int(4 * s), top + int(ch) - int(4 * s)
         cells: list[Cell] = []
+        row_hl = _row_spikes(yel, top, s, x0, pitch, cw, int(cfg["max_cells"]), W)
         for k in range(int(cfg["max_cells"])):
             cx = int(round(x0 + k * pitch))
             if cx + int(cw) + 3 >= W:
@@ -462,12 +491,7 @@ def analyze(roi: np.ndarray, cfg: dict, s: float, lib: RuneLibrary | None, cache
             if not (left_ok and right_ok):
                 break                                  # 칸이 더 없음
             # 노란 장식: 칸 위 4~7px 띠에서 왼쪽/가운데/오른쪽 세 곳 모두 노란 점
-            sy0, sy1 = max(0, top - int(round(7 * s))), max(0, top - int(round(3 * s)))
-            band = yel[sy0:sy1, cx + int(2 * s):cx + int(cw) - int(2 * s)]
-            hl = False
-            if band.size:
-                thirds = np.array_split(band, 3, axis=1)
-                hl = all(t.sum() >= 2 for t in thirds)
+            hl = row_hl[k] if k < len(row_hl) else False
             cell = Cell(cx, top, int(round(cw)), int(round(ch)), hl)
             # 칸은 화면 위치로 기억 (줄 인식이 흔들리거나 한 줄이 잠깐 빠져도 같은 칸을 찾음)
             key = (top, k)
@@ -532,6 +556,24 @@ def roi_rect(cfg: dict, game_rect: tuple[int, int, int, int]) -> tuple[int, int,
 # ---------------------------------------------------------------------------
 # 선택 기록
 # ---------------------------------------------------------------------------
+def sig_match(a, b) -> bool:
+    """두 유적 창 지문이 같은 창인지. 줄 수·칸 수·노란 장식 위치는 똑같아야 하고,
+    룬 이름은 마우스 강조 등으로 한두 칸 다르게 읽힐 수 있어 85% 이상 같으면 같은 창으로 본다."""
+    if a is None or b is None or len(a) != len(b):
+        return False
+    same = total = 0
+    for ra, rb in zip(a, b):
+        if len(ra) != len(rb):
+            return False
+        for (na, ha), (nb, hb) in zip(ra, rb):
+            if bool(ha) != bool(hb):
+                return False
+            if na and nb:
+                total += 1
+                same += na == nb
+    return total == 0 or same / total >= 0.85
+
+
 class SelectionTracker:
     """일지가 열린 상태에서 줄을 클릭하고 곧 일지가 닫히면, 그 줄의 장식 룬을 '선택함'으로 기록.
 
@@ -552,7 +594,7 @@ class SelectionTracker:
         """선택한 룬 목록. exclude_sig: 이 유적 창에서 고른 것은 빼고 (같은 창을 다시 열었을 때 중복 표시 방지)"""
         out: list[str] = []
         for e, sg in zip(self.entries, self.sigs):
-            if exclude_sig is not None and sg == exclude_sig:
+            if exclude_sig is not None and sig_match(sg, exclude_sig):
                 continue
             for r in e:
                 if r not in out:
@@ -573,8 +615,9 @@ class SelectionTracker:
         if not runes:
             return None
         self.last_replaced = None
-        if sig is not None and sig in self.sigs:
-            i = len(self.sigs) - 1 - self.sigs[::-1].index(sig)     # 같은 창에서 고른 가장 최근 선택
+        idx = [i for i, sg in enumerate(self.sigs) if sig_match(sg, sig)]
+        if idx:
+            i = idx[-1]                                             # 같은 창에서 고른 가장 최근 선택
             self.last_replaced = self.entries.pop(i)
             self.sigs.pop(i)
         self.entries.append(list(runes))
