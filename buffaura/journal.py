@@ -36,6 +36,7 @@ DEFAULT_JOURNAL = {
     "max_cells": 10,
     "strip_x": [50, 545],
     "match_threshold": 0.6,
+    "auto_learn": False,         # 처음 보는 장식 룬을 '룬_새NN'으로 자동 등록 (룬 33종이 다 있어 기본 꺼짐)
     "commit_window": 1.5,
     "tiers": {"풍요": "SS", "권능": "S", "죽음": "S", "유대": "S", "시간": "A", "서약": "A", "부활": "A",
               "영혼": "C"},
@@ -118,6 +119,22 @@ _AUTO_RE = re.compile(r"^룬_새\d+$")
 _BAD_SAMPLES = {"207c3babf724a8540d53a2ad34aa85293f4cc41a"}
 
 
+# 마우스 올린 줄처럼 칸 모양이 조금 달라 점수가 기준(0.6)에 못 미쳐도, 한 룬만 뚜렷하게 닮았으면 그 룬으로 본다.
+# 서로 다른 룬끼리는 가장 비슷한 쌍도 0.52 (보호·달)라, 0.42 이상이면서 2등과 0.15 이상 차이 나면 안전하다.
+CLEAR_MIN, CLEAR_GAP = 0.42, 0.15
+
+
+def _best_two(per: dict[str, float]) -> tuple[str, float, float]:
+    if not per:
+        return "", 0.0, 0.0
+    ranked = sorted(per.items(), key=lambda kv: -kv[1])
+    return ranked[0][0], ranked[0][1], (ranked[1][1] if len(ranked) > 1 else 0.0)
+
+
+def _clear_winner(best: float, second: float) -> bool:
+    return best >= CLEAR_MIN and best - second >= CLEAR_GAP
+
+
 def _sha1(path: str) -> str:
     with open(path, "rb") as f:
         return hashlib.sha1(f.read()).hexdigest()
@@ -175,19 +192,25 @@ def migrate_rune_names(root: str, refs_dir: str | None = None) -> list[tuple[str
                 src = os.path.join(root, d)
                 if not (_AUTO_RE.match(d) and os.path.isdir(src)):
                     continue
-                best, best_name = 0.0, ""
+                per: dict[str, float] = {}
                 for f in glob.glob(os.path.join(src, "*.png")):
                     img = imread(f)
                     if img is None:
                         continue
                     m = ink_map(img)
+                    if float(m.max()) < 30:                 # 무늬 없는 빈 칸 그림 → 버림
+                        os.remove(f)
+                        continue
                     for name, ref in refs:
                         sc = max(similarity(m, ref), similarity(ref, m))
-                        if sc > best:
-                            best, best_name = sc, name
-                if best >= 0.8:
+                        per[name] = max(per.get(name, 0.0), sc)
+                best_name, best, second = _best_two(per)
+                if best >= 0.8 or _clear_winner(best, second):
                     _merge_folder(src, os.path.join(root, best_name))
                     done.append((d, best_name))
+                elif not glob.glob(os.path.join(src, "*.png")):
+                    shutil.rmtree(src, ignore_errors=True)
+                    done.append((d, "삭제"))
     except Exception:
         logging.getLogger("buffaura").exception("룬 이름 정리 실패")
     if done:
@@ -196,9 +219,11 @@ def migrate_rune_names(root: str, refs_dir: str | None = None) -> list[tuple[str
 
 
 class RuneLibrary:
-    def __init__(self, root: str | None = None, threshold: float = 0.6):
+    def __init__(self, root: str | None = None, threshold: float = 0.6, auto_learn: bool = False):
         self.root = root or os.path.join(ASSETS_DIR, "runes")
         self.threshold = threshold
+        # 게임 룬 33종이 모두 들어 있으므로 기본은 새로 등록하지 않음 (잘못 잘린 칸이 '룬_새'로 쌓이는 것 방지)
+        self.auto_learn = auto_learn
         self._lock = threading.Lock()
         self.samples: list[tuple[str, np.ndarray, str]] = []   # (이름, ink map, 파일)
         self.icons: dict[str, str] = {}                        # 이름 → 대표 이미지 파일
@@ -242,9 +267,11 @@ class RuneLibrary:
                 sc = max(similarity(m, ref), similarity(ref, m))
                 if sc > best.get(name, -1):
                     best[name] = sc
-        name, score = (max(best.items(), key=lambda kv: kv[1]) if best else ("", 0.0))
-        if score < self.threshold:
-            if not learn or float(m.max()) < 30:     # 무늬가 거의 없으면 칸이 아님
+        name, score, second = _best_two(best)
+        if score < self.threshold and _clear_winner(score, second):
+            pass                                     # 기준엔 못 미치지만 한 룬만 뚜렷하게 닮음 → 그 룬
+        elif score < self.threshold:
+            if not (learn and self.auto_learn) or float(m.max()) < 30:     # 무늬가 거의 없으면 칸이 아님
                 return "", score
             name = self._next_auto_name()
             folder = os.path.join(self.root, name)

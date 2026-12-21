@@ -141,7 +141,8 @@ class BuffAuraApp:
         self._learned_pending: set[str] = set()
 
         jc = self.cfg["journal"]
-        self.rune_lib = RuneLibrary(threshold=float(jc.get("match_threshold", 0.6)))
+        self.rune_lib = RuneLibrary(threshold=float(jc.get("match_threshold", 0.6)),
+                                    auto_learn=bool(jc.get("auto_learn", False)))
         self.poller = InputPoller({"undo": jc.get("undo_key", "F9"), "reset": jc.get("reset_key", "F10")})
         self.poller.start()
         self.jwin: JournalOverlay | None = None
