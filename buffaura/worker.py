@@ -253,6 +253,7 @@ class CaptureWorker(QThread):
         cur_sig = None
         if jcfg.get("enabled", True) and self.rune_lib is not None and not is_loading:
             jl, jt, jw, jh, js = journal.roi_rect(jcfg, game_rect)
+            rt = max(6, int(round(20 * js)))      # 같은 줄로 볼 위치 차이 (줄 간격은 최소 47px)
             cap_time = time.monotonic()
             roi = cv2.cvtColor(np.asarray(sct.grab({"left": jl, "top": jt, "width": jw, "height": jh})),
                                cv2.COLOR_BGRA2BGR)
@@ -271,7 +272,7 @@ class CaptureWorker(QThread):
                 self._jsig = sig
                 # 내용이 바뀐 줄은 그 줄의 기억만 지움 (줄 인식이 흔들리는 것만으로는 지우지 않음)
                 for top in stats.get("changed_rows", ()):
-                    for kt in [kt for kt in self._jrow_runes if abs(kt - top) <= 6]:
+                    for kt in [kt for kt in self._jrow_runes if abs(kt - top) <= rt]:
                         del self._jrow_runes[kt]
                 self._last_open_roi = roi
                 self._last_open_scale = js
@@ -287,13 +288,13 @@ class CaptureWorker(QThread):
             seen_keys = set()
             for i, r in enumerate(rows):
                 top = r.cells[0].y
-                kt = next((t for t in self._jrow_runes if abs(t - top) <= 6), top)
+                kt = next((t for t in self._jrow_runes if abs(t - top) <= rt), top)
                 known = self._jrow_runes.setdefault(kt, [])
                 if stable:
                     for name in r.runes():
                         if name not in known:
                             known.append(name)
-                sk = next((t for t in self._session_rows if abs(t - top) <= 6), top)
+                sk = next((t for t in self._session_rows if abs(t - top) <= rt), top)
                 seen_keys.add(sk)
                 self._session_rows[sk] = {
                     "rect": (jl + r.x0, jt + r.y0, jl + r.x1, jt + r.y1),

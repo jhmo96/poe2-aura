@@ -114,6 +114,8 @@ RUNE_RENAMES = {
     "무명19": "보호", "무명20": "화염", "무명21": "냉기",
 }
 _AUTO_RE = re.compile(r"^룬_새\d+$")
+# 잘못 배포된 샘플 (v1.0.4에 섞여 들어간, 화면 표시가 찍힌 자동 등록 그림) → 있으면 지운다
+_BAD_SAMPLES = {"207c3babf724a8540d53a2ad34aa85293f4cc41a"}
 
 
 def _sha1(path: str) -> str:
@@ -150,6 +152,13 @@ def migrate_rune_names(root: str, refs_dir: str | None = None) -> list[tuple[str
     if not os.path.isdir(root):
         return done
     try:
+        for f in glob.glob(os.path.join(root, "*", "*.png")):
+            if _sha1(f) in _BAD_SAMPLES:
+                os.remove(f)
+                d = os.path.dirname(f)
+                if not os.listdir(d):
+                    os.rmdir(d)
+                done.append((os.path.basename(d), "삭제"))
         for old, new in RUNE_RENAMES.items():
             src = os.path.join(root, old)
             if os.path.isdir(src):
@@ -456,29 +465,26 @@ def analyze(roi: np.ndarray, cfg: dict, s: float, lib: RuneLibrary | None, cache
         t0 = find_near(first)
         if t0 is not None:
             rows_top = [t0]
-    elif len(rows_top) == 1 and 0 < abs(rows_top[0] - first) <= 8 * s:
-        t2 = find_near(first)
-        if t2 is not None:
-            rows_top = [t2]
-    if len(rows_top) >= 2:
-        cands = {int(round(47 * s)), int(round(81 * s))}
-        cands |= {b - a for a, b in zip(rows_top, rows_top[1:]) if b - a >= chi + 6}
-        base = first if abs(rows_top[0] - first) <= 8 * s else rows_top[0]
-        best_p, best_fit = None, -1
-        for p in sorted(cands):
-            fit = sum(1 for t in rows_top if abs((t - base) - round((t - base) / p) * p) <= tol)
-            if fit > best_fit:
-                best_p, best_fit = p, fit
-        if best_p and best_fit >= len(rows_top) - 1 and best_fit < len(rows_top):
-            snapped = []
-            for t in rows_top:
-                g = base + round((t - base) / best_p) * best_p
-                if abs(t - g) > tol:
-                    t2 = find_near(g)
-                    t = t2 if t2 is not None else t
-                if not snapped or t - snapped[-1] >= chi + 6:
-                    snapped.append(t)
-            rows_top = snapped
+    else:
+        # 줄마다 앞 줄 기준으로 맞춘다. 줄 간격은 일지 안에서도 81px(보상 글 두 줄)·47px(한 줄)이 섞일 수 있다.
+        # 첫 줄은 항상 일지의 같은 자리에서 시작한다.
+        gaps = [b - a for a, b in zip(rows_top, rows_top[1:])]
+        pitches = sorted({int(round(47 * s)), int(round(81 * s))}
+                         | {g for g in gaps if g >= chi + 6 and sum(abs(g - h) <= 1 for h in gaps) >= 2})
+        snapped: list[int] = []
+        for t in rows_top:
+            if not snapped:
+                g = first if abs(t - first) <= 8 * s else None
+            else:
+                gap = t - snapped[-1]
+                p = min(pitches, key=lambda q: abs(gap - q))
+                g = snapped[-1] + p if abs(gap - p) <= 8 * s else None
+            if g is not None and abs(t - g) > tol:
+                t2 = find_near(g)
+                t = t2 if t2 is not None else t
+            if not snapped or t - snapped[-1] >= chi + 6:
+                snapped.append(t)
+        rows_top = snapped
 
     if rows_top:
         gaps = [b - a for a, b in zip(rows_top, rows_top[1:])]
