@@ -327,26 +327,50 @@ def _fp_sim(a, b) -> float:
 
 
 FP_SAME = 0.8
+HL_CONFIRM = 2          # 노란 장식은 연속 2프레임 이상 보여야 확정 (순간적인 오인식 방지)
+
+
+_SPIKE_T: dict[float, np.ndarray] = {}
+
+
+def _spike_template(s: float) -> np.ndarray | None:
+    """노란 장식(칸 위 왕관 모양 세 갈래) 견본. 여러 일지에서 실제 장식을 평균낸 것 (칸 너비 33px, 1080p 기준)."""
+    key = round(s, 3)
+    if key not in _SPIKE_T:
+        img = imread(os.path.join(ASSETS_DIR, "expedition", "spike.png"))
+        if img is None:
+            return None
+        t = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+        if abs(s - 1.0) > 0.01:
+            t = cv2.resize(t, (max(8, int(round(t.shape[1] * s))), max(3, int(round(t.shape[0] * s)))),
+                           interpolation=cv2.INTER_AREA)
+        _SPIKE_T[key] = t
+    return _SPIKE_T[key]
+
+
+SPIKE_MATCH = 0.68      # 실제 장식 0.76 이상, 장식 없는 칸·테두리 0.57 이하 (받은 일지 화면들 기준)
 
 
 def _row_spikes(yel: np.ndarray, top: int, s: float, x0: float, pitch: float, cw: float, max_cells: int, W: int) -> list[bool]:
-    """줄의 칸마다 노란 장식(칸 위 3~7px 띠의 왼쪽·가운데·오른쪽 노란 점)이 있는지."""
-    sy0, sy1 = max(0, top - int(round(7 * s))), max(0, top - int(round(3 * s)))
+    """줄의 칸마다 노란 장식이 있는지. 칸 위쪽에서 장식 견본과 모양을 맞춰 본다.
+    줄 위치가 몇 px 어긋나도 되도록 위아래로 넉넉히 찾고, 가로로 긴 테두리 선은 모양이 달라 걸리지 않는다."""
+    T = _spike_template(s)
     out = []
+    yf = yel.astype(np.float32)
+    th, tw = (T.shape if T is not None else (0, 0))
     for k in range(max_cells):
         cx = int(round(x0 + k * pitch))
         if cx + int(cw) + 3 >= W:
             break
-        band = yel[sy0:sy1, cx + int(2 * s):cx + int(cw) - int(2 * s)]
         hl = False
-        if band.size:
-            # 마우스 올린 줄의 금색 테두리처럼 칸 너비 전체를 가로지르는 선은 장식이 아니므로 뺀다
-            band = band[band.mean(axis=1) < 0.85]
-            if band.size:
-                thirds = np.array_split(band, 3, axis=1)
-                hl = all(t.sum() >= 2 for t in thirds)
+        if T is not None:
+            y0, y1 = max(0, top - int(round(14 * s))), max(0, top + int(round(4 * s)))
+            xa, xb = max(0, cx - int(round(2 * s))), min(W, cx + int(round(cw)) + int(round(2 * s)))
+            reg = yf[y0:y1, xa:xb]
+            if reg.shape[0] >= th and reg.shape[1] >= tw and reg.any():
+                hl = float(cv2.matchTemplate(reg, T, cv2.TM_CCOEFF_NORMED).max()) >= SPIKE_MATCH
         out.append(hl)
-    # 장식은 한 줄에 몇 칸뿐이다. 대부분 칸이 장식으로 읽히면 금색 테두리를 잘못 읽은 것 → 이번 화면에서는 장식 없음으로 본다
+    # 장식은 한 줄에 몇 칸뿐이다. 대부분 칸이 장식으로 읽히면 뭔가 잘못 읽은 것 → 이번 화면에서는 장식 없음으로 본다
     n = sum(out)
     if (len(out) >= 4 and n == len(out)) or (len(out) >= 5 and n >= 0.6 * len(out)):
         out = [False] * len(out)
@@ -516,13 +540,16 @@ def analyze(roi: np.ndarray, cfg: dict, s: float, lib: RuneLibrary | None, cache
                 if ent and ent.get("name") is not None and _fp_sim(fp, ent["fp"]) >= FP_SAME:
                     # 같은 내용(반짝임 정도의 변화 포함): 처음 읽은 결과 유지, 장식은 한 번 확인되면 유지
                     cell.name, cell.score = ent["name"], ent["score"]
-                    cell.highlighted = ent["hl"] = ent["hl"] or hl
+                    n = ent.get("hl_n", 0) + 1 if hl else 0
+                    ent["hl_n"] = n
+                    cell.highlighted = ent["hl"] = ent["hl"] or n >= HL_CONFIRM
                 elif (ent and ent.get("pend") is not None and lib is not None
                       and (_fp_sim(fp, ent["pend"]) >= FP_SAME or ent.get("pend_n", 0) >= 3)):
                     # 바뀐 걸 확인한 다음 프레임(이전 표시가 지워진 화면)에 읽음. 계속 흔들리면 3프레임 뒤 그냥 읽음
                     cell.name, cell.score = lib.identify(big, s, learn=hl)
-                    cache[key] = {"fp": fp, "name": cell.name, "score": cell.score, "hl": hl or ent.get("hl", False),
-                                  "pend": None}
+                    n = ent.get("hl_n", 0) + 1 if hl else 0
+                    cache[key] = {"fp": fp, "name": cell.name, "score": cell.score,
+                                  "hl": bool(ent.get("hl")) or n >= HL_CONFIRM, "hl_n": n, "pend": None}
                     cell.highlighted = cache[key]["hl"]
                 else:
                     if ent and ent.get("name") is not None and stats is not None:
@@ -530,8 +557,10 @@ def analyze(roi: np.ndarray, cfg: dict, s: float, lib: RuneLibrary | None, cache
                         stats.setdefault("changed_rows", set()).add(top)
                     n = (ent.get("pend_n", 0) + 1) if ent and ent.get("pend") is not None else 0
                     was_pending = bool(ent and ent.get("pend") is not None)
+                    hn = ((ent.get("hl_n", 0) if was_pending else 0) + 1) if hl else 0
                     cache[key] = {"fp": None, "name": None, "score": 0.0,
-                                  "hl": hl or (was_pending and bool(ent.get("hl"))), "pend": fp, "pend_n": n}
+                                  "hl": (was_pending and bool(ent.get("hl"))) or hn >= HL_CONFIRM, "hl_n": hn,
+                                  "pend": fp, "pend_n": n}
                     cell.pending = True
             cells.append(cell)
         if not cells:
