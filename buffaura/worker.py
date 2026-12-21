@@ -60,6 +60,7 @@ class CaptureWorker(QThread):
         self._last_open_scale = 1.0
         self._exp_widget = None
         self._exp_watch = expedition.DetonationWatch()
+        self._last_det_check = 0.0
         self.last_expedition: dict = {}
         self.loading_det: loading.LoadingDetector | None = None
         self._last_loading_strip = None
@@ -153,6 +154,12 @@ class CaptureWorker(QThread):
                 game_found = hwnd is not None
                 fg = winutil.foreground_window()
                 focused = (not winutil.IS_WIN) or (game_found and fg == hwnd)
+                if winutil.IS_WIN and not game_found and not (t0 < self._need_frame_until or self._debug_request):
+                    # 게임이 꺼져 있으면 아무것도 캡처하지 않음
+                    self.states.emit({"game_focused": False, "game_found": False, "buffs": {},
+                                      "loading": False, "journal": {}})
+                    time.sleep(1.0)
+                    continue
 
                 # 사용 중인 버프가 없으면 버프창은 캡처하지 않음 (등록·디버그 요청 때만)
                 frame = gray = None
@@ -174,7 +181,12 @@ class CaptureWorker(QThread):
                     evs.extend(e)
                 is_loading = False
                 lcfg = {**loading.DEFAULT_LOADING, **settings.get("loading", {})}
-                if lcfg.get("enabled", True):
+                jset = {**journal.DEFAULT_JOURNAL, **settings.get("journal", {})}
+                # 로딩 화면 판별이 필요한 경우만: 로딩 알림을 켰거나, 버프 표시(로딩 중 숨김)가 있거나,
+                # '로딩 화면마다 초기화'를 켰고 지울 기록이 있을 때
+                need_loading = (lcfg.get("enabled", True) or bool(self.detectors)
+                                or (jset.get("reset_on_loading", False) and bool(self.selection.entries)))
+                if need_loading:
                     if self.loading_det is None:
                         self.loading_det = loading.LoadingDetector(lcfg)
                     ll, lt, lw, lh = loading.region(lcfg, game_rect)
@@ -183,7 +195,7 @@ class CaptureWorker(QThread):
                     self._last_loading_strip = strip
                     is_loading = self.loading_state.update(self.loading_det.detect(strip, game_h), now,
                                                            float(lcfg["hide_after"]))
-                jstate = self._journal_step(settings, sct, game_rect, now, is_loading, evs)
+                jstate = self._journal_step(settings, sct, game_rect, now, is_loading, evs, focused)
                 self.states.emit({"game_focused": focused, "game_found": game_found, "buffs": out,
                                   "loading": is_loading, "journal": jstate})
                 if evs:
@@ -204,7 +216,8 @@ class CaptureWorker(QThread):
             dt = time.monotonic() - t0
             time.sleep(max(0.005, 1.0 / fps - dt))
 
-    def _journal_step(self, settings: dict, sct, game_rect, now: float, is_loading: bool, evs: list) -> dict:
+    def _journal_step(self, settings: dict, sct, game_rect, now: float, is_loading: bool, evs: list,
+                      focused: bool = True) -> dict:
         jcfg = {**journal.DEFAULT_JOURNAL, **settings.get("journal", {})}
         dbg = bool(settings.get("debug_logging", False))       # 트레이 메뉴 '디버그 기록'
         dlog = logging.info if dbg else (lambda *a, **k: None)
@@ -216,7 +229,10 @@ class CaptureWorker(QThread):
             evs.append(("journal_reset", "loading"))
         self._was_loading = is_loading
         # 탐험 기폭 감지 → 초기화
-        if jcfg.get("enabled", True) and jcfg.get("reset_on_detonate", True) and not is_loading:
+        # 지울 기록이 있을 때만, 0.15초마다 확인 (기폭 상태는 몇 초씩 유지되므로 충분)
+        if (jcfg.get("enabled", True) and jcfg.get("reset_on_detonate", True) and not is_loading and focused
+                and sel.entries and now - self._last_det_check >= 0.15):
+            self._last_det_check = now
             try:
                 if self._exp_widget is None:
                     self._exp_widget = expedition.ExpeditionWidget()
@@ -251,7 +267,8 @@ class CaptureWorker(QThread):
         rows_screen, cells_out, is_open, roi_rect = [], [], False, None
         switched = False
         cur_sig = None
-        if jcfg.get("enabled", True) and self.rune_lib is not None and not is_loading:
+        # 게임 창이 앞에 없을 때는 일지를 볼 필요 없음 (게임을 다시 누르면 바로 이어서 봄)
+        if jcfg.get("enabled", True) and self.rune_lib is not None and not is_loading and focused:
             jl, jt, jw, jh, js = journal.roi_rect(jcfg, game_rect)
             rt = max(6, int(round(20 * js)))      # 같은 줄로 볼 위치 차이 (줄 간격은 최소 47px)
             cap_time = time.monotonic()

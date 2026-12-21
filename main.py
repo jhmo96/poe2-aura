@@ -612,7 +612,8 @@ class BuffAuraApp:
                     w.preview_until = 0.0
             self._update_visibility()
         for w in self.all_windows():
-            if w.isVisible():
+            # 시간·깜빡임처럼 움직이는 표시가 있는 창만 주기적으로 다시 그림
+            if w.isVisible() and (not hasattr(w, "needs_tick") or w.needs_tick()):
                 w.update()
 
     def on_events(self, evs: list) -> None:

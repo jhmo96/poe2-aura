@@ -22,8 +22,13 @@ def exclude_from_capture(widget) -> None:
         return
     try:
         import ctypes
+        import logging
 
-        ctypes.windll.user32.SetWindowDisplayAffinity(int(widget.winId()), 0x11)  # WDA_EXCLUDEFROMCAPTURE
+        ok = ctypes.windll.user32.SetWindowDisplayAffinity(int(widget.winId()), 0x11)  # WDA_EXCLUDEFROMCAPTURE
+        if not ok and not getattr(exclude_from_capture, "_warned", False):
+            exclude_from_capture._warned = True
+            logging.warning("오버레이를 화면 캡처에서 제외하지 못함 (오류 %d). 인식할 때 표시가 함께 찍힐 수 있음",
+                            ctypes.windll.kernel32.GetLastError())
     except Exception:  # noqa: BLE001
         pass
 
@@ -494,7 +499,13 @@ class JournalOverlay(QWidget):
         self._origin = (roi[0], roi[1])
         if (self.x(), self.y(), self.width(), self.height()) != (x, y, w, h):
             self.setGeometry(x, y, w, h)
-        self.update()
+        sig = [(c.get("x"), c.get("y"), c.get("highlighted"), c.get("dup"), c.get("tier")) for c in self.cells]
+        if sig != getattr(self, "_last_sig", None):        # 표시가 바뀔 때만 다시 그림
+            self._last_sig = sig
+            self.update()
+
+    def needs_tick(self) -> bool:
+        return False                                       # 움직이는 표시 없음
 
     def has_marks(self) -> bool:
         return any(c.get("dup") or c.get("tier") for c in self.cells if c.get("highlighted"))
@@ -600,6 +611,13 @@ class ChosenListWindow(QWidget):
     def flash(self, text: str) -> None:
         self.notice, self.notice_until = text, time.monotonic() + 2.0
         self._relayout()
+
+    def needs_tick(self) -> bool:
+        # 알림 글이 떠 있는 동안만 주기적으로 다시 그림 (사라질 때 크기도 되돌림)
+        if self.notice and time.monotonic() >= self.notice_until:
+            self.notice = ""
+            self._relayout()
+        return bool(self.notice)
 
     def _items(self) -> list[str]:
         if not self.chosen and self.edit_mode:

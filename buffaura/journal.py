@@ -363,6 +363,7 @@ def _fp_sim(a, b) -> float:
 
 
 FP_SAME = 0.8
+UPPER = 0.46            # 칸 테두리 확인은 칸 위쪽 46%만 (아래쪽은 중복·티어 표시가 그려지는 자리)
 HL_CONFIRM = 2          # 노란 장식은 연속 2프레임 이상 보여야 확정 (순간적인 오인식 방지)
 
 
@@ -429,11 +430,14 @@ def analyze(roi: np.ndarray, cfg: dict, s: float, lib: RuneLibrary | None, cache
         return []
     # 1px 테두리가 위치에 따라 x±1~2 사이를 오가므로, 여러 열 중 가장 뚜렷한 쪽을 쓴다
     score = np.zeros(H, np.float32)
+    left_only = np.zeros(H, np.float32)
     for c in range(xs - 2, xs + 3):
         if c - 3 < 0 or c + 3 >= W:
             continue
         score = np.maximum(score, (L[:, c - 3] + L[:, c + 3]) / 2 - L[:, c])
-    vdark = score > 28
+        # 칸 아래쪽에 '중복' 표시가 찍혀 오른쪽이 어두워진 경우: 왼쪽(칸 사이 밝은 띠)과만 비교
+        left_only = np.maximum(left_only, L[:, c - 3] - L[:, c])
+    vdark = (score > 28) | (left_only > 45)
     # 칸 위쪽 가로 테두리: 테두리(어두움) 바로 아래가 밝은 양피지
     cx0, cx1 = xs + int(4 * s), xs + int(cw) - int(4 * s)
     hmean = L[:, cx0:cx1].mean(axis=1)
@@ -448,6 +452,7 @@ def analyze(roi: np.ndarray, cfg: dict, s: float, lib: RuneLibrary | None, cache
     while y < H - chi:
         if is_top(y):
             best = y
+            # 칸 아래쪽 절반은 이 프로그램이 '중복'·티어 표시를 그리는 자리라(캡처에 찍히는 경우) 위쪽만 본다
             frac = vdark[best + 3:best + chi - 3].mean() if chi > 8 else 0
             if frac >= 0.75:
                 rows_top.append(best)
@@ -458,7 +463,7 @@ def analyze(roi: np.ndarray, cfg: dict, s: float, lib: RuneLibrary | None, cache
     # 2) 마우스를 올린 줄은 테두리가 금색으로 바뀌어 위 방법으로는 안 잡힌다.
     #    줄 간격이 일정하므로 빈자리(첫 줄 자리, 두 줄 간격만큼 벌어진 곳)에 칸 테두리가 있으면 줄로 넣는다.
     def cells_at(top: int) -> int:
-        yb0, yb1 = top + int(4 * s), top + int(ch) - int(4 * s)
+        yb0, yb1 = top + int(4 * s), top + int(ch * UPPER)
         if top < 0 or yb1 >= H:
             return 0
         n = 0
@@ -486,7 +491,7 @@ def analyze(roi: np.ndarray, cfg: dict, s: float, lib: RuneLibrary | None, cache
 
     # 2-1) 마우스 올린 줄의 금색 테두리 때문에 줄 위치가 몇 px 어긋나게 잡히는 경우가 있다.
     #      줄은 첫 줄 위치에서 일정한 간격으로 놓이므로, 간격에 맞지 않는 줄은 간격 위치로 다시 맞춘다.
-    tol = 2.5 * s
+    tol = 1.5 * s
     if not rows_top:
         # 줄이 하나뿐인 일지에서 그 줄에 마우스를 올리면 금색 테두리 때문에 줄이 하나도 안 잡힌다 → 첫 줄 자리를 직접 확인
         t0 = find_near(first)
@@ -540,7 +545,7 @@ def analyze(roi: np.ndarray, cfg: dict, s: float, lib: RuneLibrary | None, cache
     yel = _yellow(roi)
     rows: list[Row] = []
     for i, top in enumerate(rows_top):
-        yb0, yb1 = top + int(4 * s), top + int(ch) - int(4 * s)
+        yb0, yb1 = top + int(4 * s), top + int(ch * UPPER)
         cells: list[Cell] = []
         row_hl = _row_spikes(yel, top, s, x0, pitch, cw, int(cfg["max_cells"]), W)
         for k in range(int(cfg["max_cells"])):
