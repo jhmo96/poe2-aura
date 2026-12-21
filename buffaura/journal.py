@@ -427,7 +427,12 @@ def analyze(roi: np.ndarray, cfg: dict, s: float, lib: RuneLibrary | None, cache
     # 2-1) 마우스 올린 줄의 금색 테두리 때문에 줄 위치가 몇 px 어긋나게 잡히는 경우가 있다.
     #      줄은 첫 줄 위치에서 일정한 간격으로 놓이므로, 간격에 맞지 않는 줄은 간격 위치로 다시 맞춘다.
     tol = 2.5 * s
-    if len(rows_top) == 1 and 0 < abs(rows_top[0] - first) <= 8 * s:
+    if not rows_top:
+        # 줄이 하나뿐인 일지에서 그 줄에 마우스를 올리면 금색 테두리 때문에 줄이 하나도 안 잡힌다 → 첫 줄 자리를 직접 확인
+        t0 = find_near(first)
+        if t0 is not None:
+            rows_top = [t0]
+    elif len(rows_top) == 1 and 0 < abs(rows_top[0] - first) <= 8 * s:
         t2 = find_near(first)
         if t2 is not None:
             rows_top = [t2]
